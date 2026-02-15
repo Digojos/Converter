@@ -3,12 +3,21 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 import PyPDF2
 import os
 import azure.cognitiveservices.speech as speechsdk
+import wave
+import time
+import traceback
 
 class MultiConverterGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Conversor Multifuncional")
         self.root.geometry("900x700")
+        
+        # Variáveis (definir ANTES de criar as abas)
+        self.current_text = ""
+        # Usar variáveis de ambiente para credenciais (mais seguro)
+        self.azure_key = os.getenv("AZURE_SPEECH_KEY", "")
+        self.azure_region = os.getenv("AZURE_SPEECH_REGION", "eastus")
         
         # Criar abas
         self.notebook = ttk.Notebook(root)
@@ -28,11 +37,6 @@ class MultiConverterGUI:
         self.stt_tab = tk.Frame(self.notebook)
         self.notebook.add(self.stt_tab, text="Fala → Texto (STT)")
         self.setup_stt_tab()
-        
-        # Variáveis
-        self.current_text = ""
-        self.azure_key = ""
-        self.azure_region = ""
     
     def setup_pdf_tab(self):
         # Frame para botões
@@ -62,11 +66,12 @@ class MultiConverterGUI:
         
         tk.Label(config_frame, text="Azure Key:").grid(row=0, column=0, sticky='w', pady=5)
         self.azure_key_entry = tk.Entry(config_frame, width=50, show="*")
+        self.azure_key_entry.insert(0, self.azure_key)
         self.azure_key_entry.grid(row=0, column=1, padx=5)
         
         tk.Label(config_frame, text="Azure Region:").grid(row=1, column=0, sticky='w', pady=5)
         self.azure_region_entry = tk.Entry(config_frame, width=50)
-        self.azure_region_entry.insert(0, "brazilsouth")
+        self.azure_region_entry.insert(0, self.azure_region)
         self.azure_region_entry.grid(row=1, column=1, padx=5)
         
         # Frame para opções de voz
@@ -98,6 +103,19 @@ class MultiConverterGUI:
         
         self.tts_convert_btn = tk.Button(btn_frame, text="Converter para Áudio", command=self.text_to_speech, width=20, bg='#4CAF50', fg='white')
         self.tts_convert_btn.pack(side=tk.LEFT, padx=5)
+        
+        self.tts_batch_btn = tk.Button(btn_frame, text="Processar Pasta (Lote)", command=self.batch_text_to_speech, width=20, bg='#FF9800', fg='white')
+        self.tts_batch_btn.pack(side=tk.LEFT, padx=5)
+        
+        # Barra de progresso
+        self.progress_frame = tk.Frame(self.tts_tab)
+        self.progress_frame.pack(pady=5)
+        
+        self.progress_label = tk.Label(self.progress_frame, text="", fg="blue")
+        self.progress_label.pack()
+        
+        self.progress_bar = ttk.Progressbar(self.progress_frame, length=400, mode='determinate')
+        self.progress_bar.pack()
     
     def setup_stt_tab(self):
         # Frame para configurações Azure
@@ -106,11 +124,12 @@ class MultiConverterGUI:
         
         tk.Label(config_frame, text="Azure Key:").grid(row=0, column=0, sticky='w', pady=5)
         self.stt_azure_key_entry = tk.Entry(config_frame, width=50, show="*")
+        self.stt_azure_key_entry.insert(0, self.azure_key)
         self.stt_azure_key_entry.grid(row=0, column=1, padx=5)
         
         tk.Label(config_frame, text="Azure Region:").grid(row=1, column=0, sticky='w', pady=5)
         self.stt_azure_region_entry = tk.Entry(config_frame, width=50)
-        self.stt_azure_region_entry.insert(0, "brazilsouth")
+        self.stt_azure_region_entry.insert(0, self.azure_region)
         self.stt_azure_region_entry.grid(row=1, column=1, padx=5)
         
         tk.Label(config_frame, text="Idioma:").grid(row=2, column=0, sticky='w', pady=5)
@@ -201,6 +220,100 @@ class MultiConverterGUI:
             except Exception as e:
                 messagebox.showerror("Erro", f"Erro ao carregar arquivo: {str(e)}")
     
+    def combine_wav_files(self, wav_files, output_path):
+        """Combina múltiplos arquivos WAV em um único arquivo"""
+        data = []
+        params = None
+        
+        for wav_file in wav_files:
+            with wave.open(wav_file, 'rb') as w:
+                if params is None:
+                    params = w.getparams()
+                data.append([w.getparams(), w.readframes(w.getnframes())])
+        
+        with wave.open(output_path, 'wb') as output:
+            output.setparams(params)
+            for p, frames in data:
+                output.writeframes(frames)
+    
+    def synthesize_and_combine(self, chunks, voice, azure_key, azure_region, output_path):
+        """Sintetiza chunks e combina em um único arquivo"""
+        import tempfile
+        
+        temp_files = []
+        speech_config = speechsdk.SpeechConfig(subscription=azure_key, region=azure_region)
+        speech_config.speech_synthesis_voice_name = voice
+        
+        try:
+            for i, chunk in enumerate(chunks):
+                temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+                temp_files.append(temp_file.name)
+                temp_file.close()
+                
+                # Tentar até 2 vezes com espera curta
+                max_retries = 2
+                for attempt in range(max_retries):
+                    try:
+                        audio_config = speechsdk.audio.AudioOutputConfig(filename=temp_file.name)
+                        synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=audio_config)
+                        result = synthesizer.speak_text_async(chunk).get()
+                        
+                        if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
+                            break
+                        elif result.reason == speechsdk.ResultReason.Canceled:
+                            cancellation = result.cancellation_details
+                            error_msg = f"Chunk {i+1}, tentativa {attempt+1}: {cancellation.reason} - {cancellation.error_details}"
+                            
+                            if attempt < max_retries - 1:
+                                wait_time = 5  # Espera fixa de 5s
+                                self.progress_label.config(text=f"Erro temporário! Aguardando {wait_time}s... ({attempt+1}/{max_retries})")
+                                self.root.update()
+                                time.sleep(wait_time)
+                            else:
+                                raise Exception(error_msg)
+                    except Exception as e:
+                        if attempt < max_retries - 1:
+                            time.sleep(5)
+                        else:
+                            raise
+                
+                self.progress_label.config(text=f"Processando parte {i+1}/{len(chunks)}...")
+                self.root.update()
+                
+                # Pausa pequena entre chunks
+                if i < len(chunks) - 1:
+                    time.sleep(1)
+            
+            # Combinar todos os arquivos WAV
+            self.combine_wav_files(temp_files, output_path)
+            
+        finally:
+            # Limpar arquivos temporários
+            for temp_file in temp_files:
+                try:
+                    os.unlink(temp_file)
+                except:
+                    pass
+    
+    def split_text_into_chunks(self, text, max_chars=4000):
+        """Divide o texto em chunks menores para evitar limite da API"""
+        chunks = []
+        words = text.split()
+        current_chunk = ""
+        
+        for word in words:
+            if len(current_chunk) + len(word) + 1 <= max_chars:
+                current_chunk += word + " "
+            else:
+                if current_chunk:
+                    chunks.append(current_chunk.strip())
+                current_chunk = word + " "
+        
+        if current_chunk:
+            chunks.append(current_chunk.strip())
+        
+        return chunks
+    
     def text_to_speech(self):
         azure_key = self.azure_key_entry.get().strip()
         azure_region = self.azure_region_entry.get().strip()
@@ -226,25 +339,155 @@ class MultiConverterGUI:
         # Salvar arquivo de áudio
         file_path = filedialog.asksaveasfilename(
             defaultextension=".wav",
-            filetypes=[("WAV files", "*.wav"), ("MP3 files", "*.mp3")]
+            filetypes=[("WAV files", "*.wav")]
         )
         
         if file_path:
             try:
-                speech_config = speechsdk.SpeechConfig(subscription=azure_key, region=azure_region)
-                speech_config.speech_synthesis_voice_name = selected_voice
+                # Dividir texto em chunks se for muito grande
+                chunks = self.split_text_into_chunks(text, max_chars=3500)
                 
-                audio_config = speechsdk.audio.AudioOutputConfig(filename=file_path)
-                synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=audio_config)
-                
-                result = synthesizer.speak_text_async(text).get()
-                
-                if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
+                if len(chunks) > 1:
+                    self.progress_label.config(text=f"Processando {len(chunks)} partes...")
+                    self.root.update()
+                    
+                    # Processar chunks e combinar
+                    self.synthesize_and_combine(chunks, selected_voice, azure_key, azure_region, file_path)
+                    
+                    self.progress_label.config(text="")
                     messagebox.showinfo("Sucesso", f"Áudio gerado com sucesso!\n{file_path}")
                 else:
-                    messagebox.showerror("Erro", f"Erro na síntese: {result.reason}")
+                    # Texto pequeno, processar diretamente
+                    speech_config = speechsdk.SpeechConfig(subscription=azure_key, region=azure_region)
+                    speech_config.speech_synthesis_voice_name = selected_voice
+                    
+                    audio_config = speechsdk.audio.AudioOutputConfig(filename=file_path)
+                    synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=audio_config)
+                    
+                    result = synthesizer.speak_text_async(text).get()
+                    
+                    if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
+                        messagebox.showinfo("Sucesso", f"Áudio gerado com sucesso!\n{file_path}")
+                    elif result.reason == speechsdk.ResultReason.Canceled:
+                        cancellation = result.cancellation_details
+                        messagebox.showerror("Erro", f"Erro na síntese:\n{cancellation.reason}\n{cancellation.error_details}")
+                    else:
+                        messagebox.showerror("Erro", f"Erro na síntese: {result.reason}")
             except Exception as e:
                 messagebox.showerror("Erro", f"Erro ao gerar áudio: {str(e)}")
+    
+    def batch_text_to_speech(self):
+        """Processa múltiplos arquivos TXT de uma pasta"""
+        azure_key = self.azure_key_entry.get().strip()
+        azure_region = self.azure_region_entry.get().strip()
+        
+        if not azure_key or not azure_region:
+            messagebox.showerror("Erro", "Preencha as credenciais do Azure!")
+            return
+        
+        # Selecionar pasta com arquivos TXT
+        input_folder = filedialog.askdirectory(title="Selecione a pasta com arquivos TXT")
+        if not input_folder:
+            return
+        
+        # Perguntar se quer usar a mesma pasta ou outra
+        use_same_folder = messagebox.askyesno(
+            "Pasta de Saída", 
+            "Deseja salvar os áudios na mesma pasta dos arquivos TXT?\n\n"
+            "Sim = mesma pasta\n"
+            "Não = escolher outra pasta"
+        )
+        
+        if use_same_folder:
+            output_folder = input_folder
+        else:
+            output_folder = filedialog.askdirectory(title="Selecione a pasta para salvar os áudios")
+            if not output_folder:
+                return
+        
+        # Listar todos os arquivos .txt
+        txt_files = [f for f in os.listdir(input_folder) if f.lower().endswith('.txt')]
+        
+        if not txt_files:
+            messagebox.showwarning("Aviso", "Nenhum arquivo TXT encontrado na pasta!")
+            return
+        
+        # Mapear voz selecionada
+        voice_map = {
+            'pt-BR-FranciscaNeural (Feminino)': 'pt-BR-FranciscaNeural',
+            'pt-BR-AntonioNeural (Masculino)': 'pt-BR-AntonioNeural',
+            'en-US-JennyNeural (Feminino)': 'en-US-JennyNeural',
+            'en-US-GuyNeural (Masculino)': 'en-US-GuyNeural'
+        }
+        selected_voice = voice_map[self.voice_combo.get()]
+        
+        # Configurar Azure
+        speech_config = speechsdk.SpeechConfig(subscription=azure_key, region=azure_region)
+        speech_config.speech_synthesis_voice_name = selected_voice
+        
+        # Processar cada arquivo
+        self.progress_bar['maximum'] = len(txt_files)
+        self.progress_bar['value'] = 0
+        
+        errors = []
+        
+        for idx, txt_file in enumerate(txt_files):
+            try:
+                # Ler arquivo de texto
+                txt_path = os.path.join(input_folder, txt_file)
+                with open(txt_path, 'r', encoding='utf-8') as f:
+                    text = f.read().strip()
+                
+                if not text:
+                    errors.append(f"{txt_file}: arquivo vazio")
+                    continue
+                
+                # Nome do arquivo de saída
+                output_filename = os.path.splitext(txt_file)[0] + ".wav"
+                output_path = os.path.join(output_folder, output_filename)
+                
+                # Atualizar progresso
+                self.progress_label.config(text=f"Processando: {txt_file} ({idx+1}/{len(txt_files)})")
+                self.root.update()
+                
+                # Dividir em chunks
+                chunks = self.split_text_into_chunks(text, max_chars=3500)
+                
+                if len(chunks) > 1:
+                    # Processar chunks e combinar
+                    self.synthesize_and_combine(chunks, selected_voice, azure_key, azure_region, output_path)
+                else:
+                    # Texto pequeno, processar diretamente
+                    audio_config = speechsdk.audio.AudioOutputConfig(filename=output_path)
+                    synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=audio_config)
+                    result = synthesizer.speak_text_async(text).get()
+                    
+                    if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
+                        if result.reason == speechsdk.ResultReason.Canceled:
+                            cancellation = result.cancellation_details
+                            raise Exception(f"Erro na síntese: {cancellation.reason} - {cancellation.error_details}")
+                        else:
+                            raise Exception(f"Erro na síntese: {result.reason}")
+                
+                # Atualizar barra de progresso
+                self.progress_bar['value'] = idx + 1
+                self.root.update()
+                
+            except Exception as e:
+                error_detail = f"{txt_file}:\n  {type(e).__name__}: {str(e)}"
+                print(f"ERRO COMPLETO em {txt_file}:")
+                print(traceback.format_exc())
+                errors.append(error_detail)
+        
+        # Finalizar
+        self.progress_label.config(text="")
+        self.progress_bar['value'] = 0
+        
+        if errors:
+            error_msg = f"Processamento concluído com erros ({len(errors)}/{len(txt_files)} falharam):\n\n" + "\n\n".join(errors)
+            messagebox.showwarning("Aviso", error_msg)
+        else:
+            messagebox.showinfo("Sucesso", f"Todos os {len(txt_files)} arquivos foram convertidos com sucesso!\n\nPasta de saída:\n{output_folder}")
     
     # Métodos STT
     def speech_to_text_mic(self):
