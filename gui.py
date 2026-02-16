@@ -6,6 +6,25 @@ import azure.cognitiveservices.speech as speechsdk
 import wave
 import time
 import traceback
+from dotenv import load_dotenv
+from pathlib import Path
+
+# Carregar variáveis de ambiente do arquivo .env
+env_path = Path(__file__).parent / '.env'
+load_dotenv(dotenv_path=env_path)
+
+# Se não carregou, tentar ler manualmente
+if not os.getenv("AZURE_SPEECH_KEY"):
+    try:
+        if env_path.exists():
+            with open(env_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith('#') and '=' in line:
+                        key, value = line.split('=', 1)
+                        os.environ[key.strip()] = value.strip()
+    except Exception as e:
+        print(f"Erro ao carregar .env manualmente: {e}")
 
 class MultiConverterGUI:
     def __init__(self, root):

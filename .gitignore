@@ -18,6 +18,7 @@ dist/
 *.wav
 *.pdf
 *.txt
+!requirements.txt
 
 # IDE
 .vscode/
